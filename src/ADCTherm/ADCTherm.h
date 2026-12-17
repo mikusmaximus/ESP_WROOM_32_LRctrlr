@@ -2,33 +2,41 @@
 
 #include <Arduino.h>
 
+// Thermistor measurement chain (see "Temperature control" notes):
+//   ADC -> analogReadMilliVolts() -> V -> R_th = R_f * V / (V_s - V)
+//   -> Steinhart-Hart -> T
 namespace Thermistor
 {
-    // Set true once the temperature conversion is calibrated.
-    // Currently, the conversion is only a placeholder.
-    constexpr bool TEMPERATURE_CALIBRATED = false;
-
     // Configure the ADC for thermistor measurements.
     void initialize();
 
-    // Acquire and average a new set of ADC samples.
+    // Acquire and average a new set of ADC samples, update temperature.
     void update();
 
-    // Return the latest averaged raw ADC measurement.
+    // Latest single raw ADC reading (0..4095), for diagnostics.
     uint16_t getRawADC();
 
-    // Return the nominal ADC voltage.
+    // Averaged, factory-calibrated ADC node voltage (V).
     float getVoltage();
 
-    // Convert an ADC voltage into a temperature estimate.
+    // Latest thermistor resistance (ohms), NAN if the sensor is invalid.
+    float getResistance();
+
+    // Convert an ADC node voltage into temperature (degC). NAN if invalid.
     float voltageToTemperature(float voltage);
 
-    // Return the latest temperature estimate.
+    // Latest unfiltered temperature (degC).
     float getTemperatureEstimate();
 
-    // Return the latest temperature gradient in degrees per second.
+    // Low-pass filtered temperature used by the control loop (degC).
+    float getFilteredTemperature();
+
+    // Temperature gradient of the filtered temperature (degC/s).
     float getTemperatureGradient();
 
-    // Return whether the temperature conversion is calibrated.
+    // True when the reading is within the plausible window.
+    bool isSensorValid();
+
+    // True when the divider supply V_s has been measured and entered.
     bool isTemperatureCalibrated();
 }

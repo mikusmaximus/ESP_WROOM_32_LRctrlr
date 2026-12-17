@@ -1,4 +1,4 @@
-#include "dac.h"
+#include "DAC.h"
 
 #include <Wire.h>
 

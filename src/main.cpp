@@ -5,6 +5,9 @@
 #include "DAC/DAC.h"
 #include "COM/serialCOM.h"
 #include "ADCTherm/ADCTherm.h"
+#include "Control/BiasControl.h"
+#include "Settings/Settings.h"
+#include "OPA462/OPA462.h"
 
 // CONTROL LOOP
 static uint32_t lastControlLoopTime = 0;
@@ -13,104 +16,17 @@ void controlLoop()
 {
     Thermistor::update();
 
-    // Future control-loop operations:
-    // - Temperature compensation
-    // - Additional system monitoring
+    // Temperature compensation (no-op in PASSIVE mode).
+    BiasControl::update();
 }
 
 // TELEMETRY CONFIGURATION
 constexpr uint32_t TELEMETRY_PERIOD_MS = 200;
 static uint32_t lastTelemetryTime = 0;
 
-// OPA462 STATE
+// OPA462 PRESENCE
 static constexpr bool OPA462_PRESENT =
     (DEFAULT_PROTOTYPE_MODE == PrototypeMode::PROTOTYPE_A);
-
-static bool opaFaultLatched = false;
-static bool opaEnabled = false;
-
-// Forward declarations.
-static void serviceOPA462Fault();
-static bool requestOPA462Enable();
-
-// Handle a serial ENABLE command.
-// A latched fault is cleared only by this explicit user request,
-// and only after the physical status flag is inactive.
-static bool requestOPA462Enable()
-{
-    if (!OPA462_PRESENT)
-        return false;
-
-    if (GPIO::readOPA462Status())
-        return false;
-
-    // GPIO performs its own status check immediately before driving HIGH.
-    if (!GPIO::setOPA462Enable(true))
-        return false;
-
-    // Check again after the enable request to catch a fault that appeared
-    // during the operation. The regular fault service also checks every loop.
-    if (GPIO::readOPA462Status())
-    {
-        GPIO::setOPA462Enable(false);
-        opaEnabled = false;
-        opaFaultLatched = true;
-        SerialProtocol::setDACFaultLock(true);
-        DAC::write(0);
-        return false;
-    }
-
-    opaFaultLatched = false;
-    opaEnabled = true;
-
-    // Releasing the DAC lock does not restore the previous setpoint.
-    // DAC remains at zero until the user sends a new code.
-    SerialProtocol::setDACFaultLock(false);
-
-    return true;
-}
-
-// FAULT HANDLING
-static void serviceOPA462Fault()
-{
-    if (!OPA462_PRESENT)
-        return;
-
-    if (!GPIO::readOPA462Status())
-        return;
-
-    if (!opaFaultLatched)
-    {
-        // Latch first so subsequent serial commands are rejected.
-        opaFaultLatched = true;
-        SerialProtocol::setDACFaultLock(true);
-
-        // Disable the amplifier and force the DAC to zero.
-        GPIO::setOPA462Enable(false);
-        opaEnabled = false;
-
-        if (!DAC::write(0))
-        {
-            Serial.println(
-                "CRITICAL ERROR: DAC failed to zero during OPA462 fault."
-            );
-        }
-
-        Serial.println();
-        Serial.println("================================");
-        Serial.println("OPA462 FAULT DETECTED!");
-        Serial.println("OPA462 disabled.");
-        Serial.println("DAC setpoint forced to zero.");
-        Serial.println("Fault is latched.");
-        Serial.println("================================");
-    }
-    else
-    {
-        // Continue enforcing the disabled state while the fault is active.
-        GPIO::setOPA462Enable(false);
-        opaEnabled = false;
-    }
-}
 
 // SYSTEM INITIALIZATION
 void setup()
@@ -122,6 +38,7 @@ void setup()
     Serial.println("=== ESP32 CONTROLLER ===");
 
     GPIO::initialize(DEFAULT_PROTOTYPE_MODE);
+    Settings::initialize();
     Thermistor::initialize();
 
     if (!DAC::initialize())
@@ -146,26 +63,34 @@ void setup()
 
     Serial.println("DAC initialized. Output set to 0 V.");
 
+    // Boots in PASSIVE mode with a zero setpoint.
+    BiasControl::initialize();
+
+    // Attaches the Status Flag interrupt (Prototype A only).
+    OPA462::initialize(OPA462_PRESENT);
+
     SerialProtocol::initialize();
-    SerialProtocol::setEnableRequestHandler(requestOPA462Enable);
+    SerialProtocol::setEnableRequestHandler(OPA462::requestEnable);
 
     uint32_t currentTime = millis();
     lastControlLoopTime = currentTime;
     lastTelemetryTime = currentTime;
 
-    // Detect a fault that is already present at startup.
-    serviceOPA462Fault();
+    // Handle a fault that is already present at startup.
+    OPA462::service();
 
     Serial.println();
     Serial.println("Enter a DAC code from 0 to 65535.");
     Serial.println("Send ENABLE to enable/re-enable the OPA462.");
+    Serial.println("Send MODE ACTIVE / MODE PASSIVE to select control mode.");
+    SerialProtocol::sendConfig();
 }
 
 // MAIN LOOP
 void loop()
 {
-    // Check fault before processing any user command.
-    serviceOPA462Fault();
+    // Complete any fault response (DAC zero, lock) before user commands.
+    OPA462::service();
 
     SerialProtocol::update();
 
@@ -175,23 +100,20 @@ void loop()
     {
         lastControlLoopTime = currentTime;
         controlLoop();
+
+        // Re-check after the control loop's DAC writes.
+        OPA462::service();
     }
 
     if (currentTime - lastTelemetryTime >= TELEMETRY_PERIOD_MS)
     {
         lastTelemetryTime = currentTime;
 
-        bool faultActive =
-            OPA462_PRESENT && GPIO::readOPA462Status();
-
         SerialProtocol::sendTelemetry(
-            Thermistor::getTemperatureEstimate(),
-            Thermistor::getTemperatureGradient(),
-            Thermistor::isTemperatureCalibrated(),
-            OPA462_PRESENT,
-            opaFaultLatched,
-            faultActive,
-            opaEnabled
+            OPA462::isPresent(),
+            OPA462::isLocked(),
+            OPA462::isFaultActive(),
+            OPA462::isEnabled()
         );
     }
 }

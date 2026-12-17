@@ -1,26 +1,37 @@
 import sys
 import re
-import math
 import time
 import serial
 import serial.tools.list_ports
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QPointF, QMargins
+from PySide6.QtGui import QColor, QPalette, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
+    QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QPushButton,
     QPlainTextEdit,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
+    QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
-    QSizePolicy,
 )
+from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
+
+from demo_device import DemoDevice
 
 BAUD_RATE = 115200
 DAC_MAX_CODE = 65535
@@ -28,7 +39,23 @@ DAC_REFERENCE_VOLTAGE = 2.5
 
 # GUI telemetry supervision.
 TELEMETRY_TIMEOUT_SECONDS = 1.5
-TELEMETRY_DEMO_INTERVAL_MS = 200
+TELEMETRY_FIELDS = 19
+PLOT_WINDOW_SECONDS = 120.0
+
+# Dark theme colours.
+BG = "#16181d"
+PANEL = "#1e2128"
+CARD = "#252932"
+BORDER = "#333845"
+TEXT = "#e6e8ee"
+MUTED = "#9aa1b1"
+ACCENT = "#5b9cf5"
+GREEN = "#4cc38a"
+ORANGE = "#f0a54a"
+RED = "#f06a6a"
+GRAY = "#7d8494"
+TEMP_COLOR = "#f0a54a"
+BIAS_COLOR = "#5b9cf5"
 
 
 def code_to_voltage(code):
@@ -36,308 +63,643 @@ def code_to_voltage(code):
     return DAC_REFERENCE_VOLTAGE * code / 65536.0
 
 
+def apply_dark_theme(app):
+    app.setStyle("Fusion")
+
+    palette = QPalette()
+    palette.setColor(QPalette.Window, QColor(BG))
+    palette.setColor(QPalette.WindowText, QColor(TEXT))
+    palette.setColor(QPalette.Base, QColor(PANEL))
+    palette.setColor(QPalette.AlternateBase, QColor(CARD))
+    palette.setColor(QPalette.ToolTipBase, QColor(CARD))
+    palette.setColor(QPalette.ToolTipText, QColor(TEXT))
+    palette.setColor(QPalette.Text, QColor(TEXT))
+    palette.setColor(QPalette.Button, QColor(CARD))
+    palette.setColor(QPalette.ButtonText, QColor(TEXT))
+    palette.setColor(QPalette.Highlight, QColor(ACCENT))
+    palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    palette.setColor(QPalette.PlaceholderText, QColor(MUTED))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        palette.setColor(QPalette.Disabled, role, QColor("#5d6372"))
+    app.setPalette(palette)
+
+    app.setStyleSheet(f"""
+        QWidget {{ font-size: 13px; }}
+        QGroupBox {{
+            background: {PANEL}; border: 1px solid {BORDER};
+            border-radius: 8px; margin-top: 14px; padding: 10px 10px 10px 10px;
+            font-weight: 600;
+        }}
+        QGroupBox::title {{
+            subcontrol-origin: margin; left: 12px; padding: 0 4px;
+            color: {MUTED};
+        }}
+        QPushButton {{
+            background: {CARD}; border: 1px solid {BORDER};
+            border-radius: 6px; padding: 6px 12px;
+        }}
+        QPushButton:hover {{ border-color: {ACCENT}; }}
+        QPushButton:disabled {{ color: #5d6372; border-color: #2a2e38; }}
+        QPushButton#primary {{
+            background: {ACCENT}; border: none; color: white; font-weight: 600;
+        }}
+        QPushButton#primary:disabled {{ background: #2c3a52; color: #6f7a90; }}
+        QPushButton#segment {{
+            border-radius: 0; padding: 8px 0; font-weight: 600;
+        }}
+        QPushButton#segment:checked {{
+            background: {ACCENT}; color: white; border-color: {ACCENT};
+        }}
+        QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {{
+            background: {CARD}; border: 1px solid {BORDER};
+            border-radius: 6px; padding: 4px 6px; min-height: 22px;
+        }}
+        QPlainTextEdit {{
+            background: #111318; border: 1px solid {BORDER}; border-radius: 6px;
+            font-family: Consolas, "DejaVu Sans Mono", monospace; font-size: 12px;
+        }}
+        QSlider::groove:horizontal {{
+            height: 6px; background: {CARD}; border-radius: 3px;
+        }}
+        QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 3px; }}
+        QSlider::handle:horizontal {{
+            background: white; width: 16px; margin: -6px 0; border-radius: 8px;
+        }}
+        QFrame#card {{
+            background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px;
+        }}
+        QScrollArea {{ border: none; background: transparent; }}
+        QSplitter::handle {{ background: {BG}; }}
+    """)
+
+
+class ValueCard(QFrame):
+    """Small dashboard tile: title, large value, optional sub-line."""
+
+    def __init__(self, title):
+        super().__init__()
+        self.setObjectName("card")
+        self.setMinimumWidth(150)
+        self.setMinimumHeight(80)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(2)
+
+        self.title = QLabel(title)
+        self.title.setStyleSheet(f"color: {MUTED}; font-size: 12px;")
+
+        self.value = QLabel("--")
+        self.value.setStyleSheet("font-size: 22px; font-weight: 600;")
+
+        self.sub = QLabel("")
+        self.sub.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+
+        layout.addWidget(self.title)
+        layout.addWidget(self.value)
+        layout.addWidget(self.sub)
+
+    def set(self, value, sub=None, color=None):
+        self.value.setText(value)
+        self.value.setStyleSheet(
+            f"font-size: 22px; font-weight: 600; color: {color or TEXT};"
+        )
+        if sub is not None:
+            self.sub.setText(sub)
+
+
+def badge(text, color):
+    c = QColor(color)
+    rgb = f"{c.red()}, {c.green()}, {c.blue()}"
+    return (
+        f"background: rgba({rgb}, 40); color: {color};"
+        f"border: 1px solid rgba({rgb}, 110);"
+        "border-radius: 10px; padding: 2px 10px; font-weight: 600;"
+    )
+
+
 class ControllerGUI(QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("ESP32 Controller")
-        self.setMinimumSize(700, 650)
+        self.setWindowTitle("APD Bias Controller")
+        self.setMinimumSize(1100, 780)
 
         self.serial_port = None
         self.rx_buffer = bytearray()
         self.demo_mode = False
 
         self.last_telemetry_time = None
-        self.demo_start_time = None
-        self.last_demo_telemetry_time = 0.0
+        self.plot_t0 = None
 
         self.opa_present = False
         self.opa_fault_latched = False
         self.opa_fault_active = False
         self.opa_enabled = False
-        self.demo_opa_enabled = False
+
+        self.device_mode = None
+        self.device_config = None
+        self.last_temperature = None
 
         self.build_interface()
         self.refresh_ports()
         self.update_setpoint_display()
         self.reset_telemetry_display()
+        self.set_connected_controls(False)
 
         self.serial_timer = QTimer(self)
         self.serial_timer.timeout.connect(self.read_serial)
         self.serial_timer.start(30)
 
+    # =====================================================
+    # INTERFACE
+    # =====================================================
+
     def build_interface(self):
         central = QWidget()
         self.setCentralWidget(central)
 
-        main_layout = QVBoxLayout(central)
-        main_layout.setSpacing(12)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(14, 10, 14, 14)
+        root.setSpacing(10)
 
-        title = QLabel("ESP32 Controller")
-        title.setStyleSheet("font-size: 26px; font-weight: bold;")
+        root.addLayout(self.build_header())
 
-        subtitle = QLabel("USB Serial Control Interface")
-        subtitle.setStyleSheet("color: gray;")
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
 
-        main_layout.addWidget(title)
-        main_layout.addWidget(subtitle)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 6, 0)
+        left_layout.setSpacing(10)
+        left_layout.addWidget(self.build_mode_box())
+        left_layout.addWidget(self.build_setpoint_box())
+        left_layout.addWidget(self.build_calibration_box())
+        left_layout.addWidget(self.build_opa_box())
+        left_layout.addStretch()
 
-        # -------------------------------------------------
-        # SERIAL CONNECTION
-        # -------------------------------------------------
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setWidget(left)
+        left_scroll.setMinimumWidth(420)
 
-        connection_box = QGroupBox("Serial Connection")
-        connection_layout = QVBoxLayout(connection_box)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(6, 0, 0, 0)
+        right_layout.setSpacing(10)
+        right_layout.addWidget(self.build_status_box())
 
-        port_layout = QHBoxLayout()
+        right_split = QSplitter(Qt.Vertical)
+        right_split.setChildrenCollapsible(False)
+        right_split.addWidget(self.build_chart_box())
+        right_split.addWidget(self.build_log_box())
+        right_split.setStretchFactor(0, 3)
+        right_split.setStretchFactor(1, 2)
+        right_split.setSizes([460, 170])
+        right_layout.addWidget(right_split, stretch=1)
+
+        splitter.addWidget(left_scroll)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([460, 900])
+
+        root.addWidget(splitter, stretch=1)
+
+        self.log_message("GUI initialized.")
+
+    def build_header(self):
+        layout = QHBoxLayout()
+        layout.setSpacing(8)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(0)
+        title = QLabel("APD Bias Controller")
+        title.setStyleSheet("font-size: 22px; font-weight: 700;")
+        subtitle = QLabel("ESP32 · USB serial · thermal compensation")
+        subtitle.setStyleSheet(f"color: {MUTED};")
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle)
+        layout.addLayout(title_col)
+        layout.addStretch()
 
         self.port_selector = QComboBox()
+        self.port_selector.setMinimumWidth(240)
+        self.port_selector.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
 
         self.refresh_button = QPushButton("Refresh")
         self.refresh_button.clicked.connect(self.refresh_ports)
 
+        self.demo_checkbox = QCheckBox("Demo (no ESP32)")
+        self.demo_checkbox.stateChanged.connect(self.demo_mode_changed)
+
         self.connect_button = QPushButton("Connect")
+        self.connect_button.setObjectName("primary")
+        self.connect_button.setMinimumWidth(110)
         self.connect_button.clicked.connect(self.toggle_connection)
 
         self.connection_status = QLabel("Disconnected")
-        self.connection_status.setStyleSheet(
-            "color: red; font-weight: bold;"
-        )
+        self.connection_status.setStyleSheet(badge("", RED))
 
-        port_layout.addWidget(QLabel("COM Port:"))
-        port_layout.addWidget(self.port_selector)
-        port_layout.addWidget(self.refresh_button)
-        port_layout.addWidget(self.connect_button)
-        port_layout.addWidget(self.connection_status)
+        layout.addWidget(QLabel("Port"))
+        layout.addWidget(self.port_selector)
+        layout.addWidget(self.refresh_button)
+        layout.addWidget(self.demo_checkbox)
+        layout.addWidget(self.connect_button)
+        layout.addWidget(self.connection_status)
+        return layout
 
-        self.demo_checkbox = QCheckBox("Demo mode (no ESP32 required)")
-        self.demo_checkbox.stateChanged.connect(
-            self.demo_mode_changed
-        )
+    def build_mode_box(self):
+        box = QGroupBox("Control mode")
+        layout = QVBoxLayout(box)
 
-        connection_layout.addLayout(port_layout)
-        connection_layout.addWidget(self.demo_checkbox)
+        seg = QHBoxLayout()
+        seg.setSpacing(0)
+        self.passive_button = QPushButton("Passive")
+        self.active_button = QPushButton("Active")
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        for b in (self.passive_button, self.active_button):
+            b.setObjectName("segment")
+            b.setCheckable(True)
+            self.mode_group.addButton(b)
+            seg.addWidget(b)
+        self.passive_button.setChecked(True)
+        self.passive_button.clicked.connect(lambda: self.request_mode("PASSIVE"))
+        self.active_button.clicked.connect(lambda: self.request_mode("ACTIVE"))
 
-        main_layout.addWidget(connection_box)
+        self.mode_description = QLabel()
+        self.mode_description.setWordWrap(True)
+        self.mode_description.setStyleSheet(f"color: {MUTED};")
 
-        # -------------------------------------------------
-        # DAC SETPOINT CONTROL
-        # -------------------------------------------------
+        layout.addLayout(seg)
+        layout.addWidget(self.mode_description)
+        self.update_mode_description("PASSIVE")
+        return box
 
-        dac_box = QGroupBox("DAC Voltage Setpoint")
-        dac_box.setMinimumHeight(210)
-        dac_layout = QVBoxLayout(dac_box)
+    def build_setpoint_box(self):
+        self.setpoint_box = QGroupBox("DAC setpoint")
+        layout = QVBoxLayout(self.setpoint_box)
+        layout.setSpacing(6)
+
+        self.setpoint_caption = QLabel("Selected DAC output")
+        self.setpoint_caption.setStyleSheet(f"color: {MUTED};")
 
         self.voltage_display = QLabel("0.00000 V")
         self.voltage_display.setAlignment(Qt.AlignCenter)
-        self.voltage_display.setStyleSheet(
-            "font-size: 36px; font-weight: bold;"
-        )
-        self.voltage_display.setMinimumHeight(65)
-        self.voltage_display.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred
-        )
+        self.voltage_display.setStyleSheet("font-size: 30px; font-weight: 700;")
+        self.voltage_display.setMinimumHeight(44)
 
-        self.code_display = QLabel("DAC code: 0")
+        self.code_display = QLabel("")
         self.code_display.setAlignment(Qt.AlignCenter)
+        self.code_display.setWordWrap(True)
+        self.code_display.setStyleSheet(f"color: {MUTED};")
 
         self.setpoint_slider = QSlider(Qt.Horizontal)
-        self.setpoint_slider.setMinimum(0)
-        self.setpoint_slider.setMaximum(DAC_MAX_CODE)
-
-        # One code per arrow-key press.
+        self.setpoint_slider.setRange(0, DAC_MAX_CODE)
         self.setpoint_slider.setSingleStep(1)
-
-        # Five codes per Page Up / Page Down press.
         self.setpoint_slider.setPageStep(5)
 
-        self.setpoint_slider.setTickPosition(
-            QSlider.TickPosition.NoTicks
-        )
+        self.setpoint_spin = QSpinBox()
+        self.setpoint_spin.setRange(0, DAC_MAX_CODE)
+        self.setpoint_spin.setMinimumWidth(90)
 
-        self.setpoint_slider.valueChanged.connect(
-            self.update_setpoint_display
-        )
+        self.setpoint_slider.valueChanged.connect(self.setpoint_spin.setValue)
+        self.setpoint_spin.valueChanged.connect(self.setpoint_slider.setValue)
+        self.setpoint_slider.valueChanged.connect(self.update_setpoint_display)
+
+        slider_row = QHBoxLayout()
+        slider_row.addWidget(self.setpoint_slider, stretch=1)
+        slider_row.addWidget(self.setpoint_spin)
 
         slider_labels = QHBoxLayout()
-        slider_labels.addWidget(QLabel("0.00000 V"))
+        lo = QLabel("0 V")
+        hi = QLabel("2.5 V DAC")
+        for w in (lo, hi):
+            w.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        slider_labels.addWidget(lo)
         slider_labels.addStretch()
-        slider_labels.addWidget(QLabel("2.50000 V"))
+        slider_labels.addWidget(hi)
 
-        self.upload_button = QPushButton("Upload Setpoint")
-        self.upload_button.setMinimumHeight(40)
-        self.upload_button.setEnabled(False)
-        self.upload_button.clicked.connect(
-            self.send_dac_command
-        )
+        buttons = QHBoxLayout()
+        self.upload_button = QPushButton("Upload setpoint")
+        self.upload_button.setObjectName("primary")
+        self.upload_button.setMinimumHeight(36)
+        self.upload_button.clicked.connect(self.send_dac_command)
 
-        dac_layout.addWidget(
-            QLabel("Selected voltage setpoint:")
-        )
-        dac_layout.addWidget(self.voltage_display)
-        dac_layout.addWidget(self.code_display)
-        dac_layout.addSpacing(10)
-        dac_layout.addWidget(self.setpoint_slider)
-        dac_layout.addLayout(slider_labels)
-        dac_layout.addSpacing(10)
-        dac_layout.addWidget(self.upload_button)
+        self.zero_button = QPushButton("Output off (0)")
+        self.zero_button.setMinimumHeight(36)
+        self.zero_button.clicked.connect(self.send_zero)
 
-        main_layout.addWidget(dac_box)
+        buttons.addWidget(self.upload_button, stretch=2)
+        buttons.addWidget(self.zero_button, stretch=1)
 
-        # -------------------------------------------------
-        # OPA462 FAULT PROTECTION
-        # -------------------------------------------------
+        layout.addWidget(self.setpoint_caption)
+        layout.addWidget(self.voltage_display)
+        layout.addWidget(self.code_display)
+        layout.addLayout(slider_row)
+        layout.addLayout(slider_labels)
+        layout.addLayout(buttons)
+        return self.setpoint_box
 
-        opa_box = QGroupBox("OPA462 Protection")
-        opa_layout = QVBoxLayout(opa_box)
+    def build_calibration_box(self):
+        box = QGroupBox("Calibration (stored on ESP32)")
+        grid = QGridLayout(box)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(1, 1)
+
+        def dspin(lo, hi, dec, step, suffix):
+            s = QDoubleSpinBox()
+            s.setRange(lo, hi)
+            s.setDecimals(dec)
+            s.setSingleStep(step)
+            s.setSuffix(suffix)
+            s.setKeyboardTracking(False)
+            return s
+
+        self.cal_vs = dspin(2.5, 3.6, 4, 0.001, " V")
+        self.cal_tref = dspin(-30, 100, 2, 0.1, " °C")
+        self.cal_k = dspin(0, 5, 4, 0.01, " V/°C")
+        self.cal_slope = dspin(1e-6, 0.1, 7, 1e-5, " V/code")
+        self.cal_offset = dspin(-200, 200, 3, 0.1, " V")
+        self.cal_maxcode = QSpinBox()
+        self.cal_maxcode.setRange(0, DAC_MAX_CODE)
+
+        self.tref_now_button = QPushButton("Use current T")
+        self.tref_now_button.clicked.connect(lambda: self.send_command("TREF NOW"))
+
+        rows = [
+            ("Divider supply V_s", self.cal_vs, None),
+            ("Reference temp T_ref", self.cal_tref, self.tref_now_button),
+            ("APD tempco k", self.cal_k, None),
+            ("HV slope", self.cal_slope, None),
+            ("HV offset", self.cal_offset, None),
+            ("Max DAC code", self.cal_maxcode, None),
+        ]
+        for r, (name, widget, extra) in enumerate(rows):
+            label = QLabel(name)
+            label.setStyleSheet(f"color: {MUTED};")
+            grid.addWidget(label, r, 0)
+            grid.addWidget(widget, r, 1)
+            if extra:
+                grid.addWidget(extra, r, 2)
+
+        self.cal_flags = QLabel("Not read from device")
+        self.cal_flags.setWordWrap(True)
+        self.cal_flags.setStyleSheet(f"color: {MUTED}; font-size: 12px;")
+        grid.addWidget(self.cal_flags, len(rows), 0, 1, 3)
+
+        btns = QHBoxLayout()
+        self.cal_read_button = QPushButton("Read from device")
+        self.cal_read_button.clicked.connect(lambda: self.send_command("GET CONFIG"))
+        self.cal_apply_button = QPushButton("Apply changes")
+        self.cal_apply_button.setObjectName("primary")
+        self.cal_apply_button.clicked.connect(self.apply_calibration)
+        btns.addWidget(self.cal_read_button)
+        btns.addWidget(self.cal_apply_button)
+        grid.addLayout(btns, len(rows) + 1, 0, 1, 3)
+        return box
+
+    def build_opa_box(self):
+        box = QGroupBox("OPA462 protection")
+        layout = QVBoxLayout(box)
 
         self.opa_status = QLabel("Waiting for controller status")
         self.opa_status.setAlignment(Qt.AlignCenter)
-        self.opa_status.setStyleSheet(
-            "font-size: 18px; font-weight: bold; color: gray;"
-        )
+        self.opa_status.setWordWrap(True)
 
-        self.opa_fault_detail = QLabel(
-            "Connect to the controller to read OPA462 status."
-        )
+        self.opa_fault_detail = QLabel("Connect to the controller to read OPA462 status.")
         self.opa_fault_detail.setAlignment(Qt.AlignCenter)
         self.opa_fault_detail.setWordWrap(True)
+        self.opa_fault_detail.setStyleSheet(f"color: {MUTED};")
 
         self.opa_enable_button = QPushButton("Enable / Re-enable OPA462")
-        self.opa_enable_button.setMinimumHeight(40)
-        self.opa_enable_button.setEnabled(False)
+        self.opa_enable_button.setMinimumHeight(34)
         self.opa_enable_button.clicked.connect(self.request_opa_enable)
 
-        opa_layout.addWidget(self.opa_status)
-        opa_layout.addWidget(self.opa_fault_detail)
-        opa_layout.addWidget(self.opa_enable_button)
+        layout.addWidget(self.opa_status)
+        layout.addWidget(self.opa_fault_detail)
+        layout.addWidget(self.opa_enable_button)
+        return box
 
-        main_layout.addWidget(opa_box)
+    def build_status_box(self):
+        box = QGroupBox("Live status")
+        layout = QVBoxLayout(box)
 
-        # -------------------------------------------------
-        # THERMISTOR MONITORING
-        # -------------------------------------------------
-
-        thermistor_box = QGroupBox("Thermistor Monitoring")
-        thermistor_layout = QVBoxLayout(thermistor_box)
-
-        status_layout = QHBoxLayout()
-        status_layout.addWidget(QLabel("Calibration status:"))
-
-        self.calibration_status = QLabel("Unknown")
-        self.calibration_status.setStyleSheet(
-            "color: gray; font-weight: bold;"
-        )
-        status_layout.addWidget(self.calibration_status)
-        status_layout.addStretch()
-
+        badges = QHBoxLayout()
+        self.mode_badge = QLabel("Mode: --")
+        self.sensor_badge = QLabel("Thermistor: --")
+        self.calibration_status = QLabel("V_s: --")
         self.telemetry_status = QLabel("Waiting for telemetry")
-        self.telemetry_status.setStyleSheet(
-            "color: gray; font-weight: bold;"
-        )
-        status_layout.addWidget(self.telemetry_status)
+        for w in (self.mode_badge, self.sensor_badge,
+                  self.calibration_status, self.telemetry_status):
+            badges.addWidget(w)
+        badges.addStretch()
 
-        values_layout = QHBoxLayout()
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.card_temp = ValueCard("Temperature")
+        self.card_grad = ValueCard("Gradient")
+        self.card_dt = ValueCard("ΔT from T_ref")
+        self.card_corr = ValueCard("Bias correction")
+        self.card_code = ValueCard("Applied DAC code")
+        self.card_bias = ValueCard("Est. APD bias")
+        cards = [self.card_temp, self.card_grad, self.card_dt,
+                 self.card_corr, self.card_code, self.card_bias]
+        for i, c in enumerate(cards):
+            grid.addWidget(c, i // 3, i % 3)
+        for col in range(3):
+            grid.setColumnStretch(col, 1)
 
-        temperature_column = QVBoxLayout()
-        temperature_title = QLabel("Temperature")
-        temperature_title.setAlignment(Qt.AlignCenter)
-        temperature_title.setStyleSheet("color: gray;")
+        layout.addLayout(badges)
+        layout.addLayout(grid)
+        return box
 
-        self.temperature_display = QLabel("--.-- °C")
-        self.temperature_display.setAlignment(Qt.AlignCenter)
-        self.temperature_display.setStyleSheet(
-            "font-size: 30px; font-weight: bold;"
-        )
+    def build_chart_box(self):
+        box = QGroupBox("Temperature and bias")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(4, 8, 4, 4)
 
-        temperature_column.addWidget(temperature_title)
-        temperature_column.addWidget(self.temperature_display)
+        self.temp_series = QLineSeries()
+        self.temp_series.setName("Temperature (°C)")
+        self.temp_series.setPen(QPen(QColor(TEMP_COLOR), 2))
 
-        gradient_column = QVBoxLayout()
-        gradient_title = QLabel("Temperature gradient")
-        gradient_title.setAlignment(Qt.AlignCenter)
-        gradient_title.setStyleSheet("color: gray;")
+        self.bias_series = QLineSeries()
+        self.bias_series.setName("Est. bias (V)")
+        self.bias_series.setPen(QPen(QColor(BIAS_COLOR), 2))
 
-        self.gradient_display = QLabel("--.-- °C/s")
-        self.gradient_display.setAlignment(Qt.AlignCenter)
-        self.gradient_display.setStyleSheet(
-            "font-size: 30px; font-weight: bold;"
-        )
+        chart = QChart()
+        chart.setTheme(QChart.ChartThemeDark)
+        chart.setBackgroundBrush(QColor(PANEL))
+        chart.setBackgroundRoundness(0)
+        chart.setMargins(QMargins(4, 4, 4, 4))
+        chart.legend().setAlignment(Qt.AlignTop)
+        chart.legend().setLabelColor(QColor(TEXT))
+        chart.addSeries(self.temp_series)
+        chart.addSeries(self.bias_series)
+        # Theme resets pens; re-apply.
+        self.temp_series.setPen(QPen(QColor(TEMP_COLOR), 2))
+        self.bias_series.setPen(QPen(QColor(BIAS_COLOR), 2))
 
-        gradient_column.addWidget(gradient_title)
-        gradient_column.addWidget(self.gradient_display)
+        self.axis_x = QValueAxis()
+        self.axis_x.setTitleText("Time (s)")
+        self.axis_x.setLabelFormat("%.0f")
+        self.axis_x.setRange(0, PLOT_WINDOW_SECONDS)
 
-        values_layout.addLayout(temperature_column)
-        values_layout.addLayout(gradient_column)
+        self.axis_temp = QValueAxis()
+        self.axis_temp.setTitleText("°C")
+        self.axis_temp.setLabelFormat("%.2f")
+        self.axis_temp.setLabelsColor(QColor(TEMP_COLOR))
+        self.axis_temp.setRange(20, 30)
 
-        thermistor_layout.addLayout(status_layout)
-        thermistor_layout.addLayout(values_layout)
+        self.axis_bias = QValueAxis()
+        self.axis_bias.setTitleText("V")
+        self.axis_bias.setLabelFormat("%.2f")
+        self.axis_bias.setLabelsColor(QColor(BIAS_COLOR))
+        self.axis_bias.setRange(0, 1)
 
-        main_layout.addWidget(thermistor_box)
+        for ax in (self.axis_x, self.axis_temp, self.axis_bias):
+            ax.setGridLineColor(QColor(BORDER))
+            ax.setLinePenColor(QColor(BORDER))
+            ax.setTitleBrush(QColor(MUTED))
+        self.axis_x.setLabelsColor(QColor(MUTED))
 
-        # -------------------------------------------------
-        # SERIAL COMMUNICATION LOG
-        # -------------------------------------------------
+        chart.addAxis(self.axis_x, Qt.AlignBottom)
+        chart.addAxis(self.axis_temp, Qt.AlignLeft)
+        chart.addAxis(self.axis_bias, Qt.AlignRight)
+        self.temp_series.attachAxis(self.axis_x)
+        self.temp_series.attachAxis(self.axis_temp)
+        self.bias_series.attachAxis(self.axis_x)
+        self.bias_series.attachAxis(self.axis_bias)
+        self.axis_bias.setGridLineVisible(False)
 
-        terminal_box = QGroupBox("Serial Communication")
-        terminal_layout = QVBoxLayout(terminal_box)
+        self.chart = chart
+        view = QChartView(chart)
+        view.setRenderHint(QPainter.Antialiasing)
+        view.setMinimumHeight(200)
+        view.setStyleSheet(f"background: {PANEL};")
+
+        clear = QPushButton("Clear plot")
+        clear.clicked.connect(self.clear_plot)
+
+        top = QHBoxLayout()
+        hint = QLabel("Passive: bias flat while T drifts · Active: bias follows T")
+        hint.setStyleSheet(f"color: {MUTED}; font-size: 12px;")
+        top.addWidget(hint)
+        top.addStretch()
+        top.addWidget(clear)
+
+        layout.addLayout(top)
+        layout.addWidget(view, stretch=1)
+        return box
+
+    def build_log_box(self):
+        box = QGroupBox("Serial communication")
+        layout = QVBoxLayout(box)
 
         self.serial_log = QPlainTextEdit()
         self.serial_log.setReadOnly(True)
         self.serial_log.setMaximumBlockCount(500)
-        self.serial_log.setStyleSheet(
-            "font-family: Consolas; font-size: 12px;"
-        )
+        self.serial_log.setMinimumHeight(70)
 
-        clear_button = QPushButton("Clear Log")
+        row = QHBoxLayout()
+        self.command_input = QLineEdit()
+        self.command_input.setPlaceholderText(
+            "Raw command, e.g. SET VS 3.291  ·  SET SLOPE 0.0024  ·  GET CONFIG"
+        )
+        self.command_input.returnPressed.connect(self.send_raw_command)
+        self.send_raw_button = QPushButton("Send")
+        self.send_raw_button.clicked.connect(self.send_raw_command)
+        clear_button = QPushButton("Clear log")
         clear_button.clicked.connect(self.serial_log.clear)
+        row.addWidget(self.command_input, stretch=1)
+        row.addWidget(self.send_raw_button)
+        row.addWidget(clear_button)
 
-        terminal_layout.addWidget(self.serial_log)
-        terminal_layout.addWidget(
-            clear_button,
-            alignment=Qt.AlignRight
-        )
+        layout.addWidget(self.serial_log)
+        layout.addLayout(row)
+        return box
 
-        main_layout.addWidget(terminal_box, stretch=1)
+    # =====================================================
+    # DISPLAY HELPERS
+    # =====================================================
 
-        self.log_message("GUI initialized.")
+    def update_mode_description(self, mode):
+        if mode == "ACTIVE":
+            self.mode_description.setText(
+                "Active: the setpoint is the bias that gives the desired APD gain "
+                "at T_ref. The ESP32 adds k·(T − T_ref) so V_bias tracks the "
+                "breakdown voltage and the gain stays constant."
+            )
+        else:
+            self.mode_description.setText(
+                "Passive: the setpoint code is written to the DAC directly. "
+                "The thermistor is monitored but does not change the output."
+            )
 
-    # -----------------------------------------------------
-    # SETPOINT DISPLAY
-    # -----------------------------------------------------
+    def bias_estimate(self, code):
+        if not self.device_config:
+            return None
+        return self.device_config["slope"] * code + self.device_config["offset"]
 
     def update_setpoint_display(self, value=None):
         code = self.setpoint_slider.value()
-        voltage = code_to_voltage(code)
-
-        self.voltage_display.setText(
-            f"{voltage:.5f} V"
+        mode = self.device_mode or (
+            "ACTIVE" if self.active_button.isChecked() else "PASSIVE"
         )
+        bias = self.bias_estimate(code)
+        bias_txt = f"≈ {bias:.2f} V bias" if bias is not None else "bias: read calibration"
 
-        self.code_display.setText(
-            f"DAC code: {code}"
-        )
+        if mode == "ACTIVE":
+            self.setpoint_box.setTitle("Gain setpoint (bias at T_ref)")
+            self.setpoint_caption.setText("Desired APD bias at the reference temperature")
+            if bias is not None:
+                self.voltage_display.setText(f"{bias:.2f} V")
+            else:
+                self.voltage_display.setText(f"code {code}")
+            tref = self.device_config["t_ref"] if self.device_config else None
+            tref_txt = f"T_ref = {tref:.2f} °C" if tref is not None else "T_ref: --"
+            self.code_display.setText(
+                f"Code {code}  ·  DAC {code_to_voltage(code):.4f} V  ·  {tref_txt}"
+            )
+        else:
+            self.setpoint_box.setTitle("DAC setpoint")
+            self.setpoint_caption.setText("Selected DAC output")
+            self.voltage_display.setText(f"{code_to_voltage(code):.5f} V")
+            self.code_display.setText(f"Code {code}  ·  {bias_txt}")
 
-    # -----------------------------------------------------
-    # THERMISTOR TELEMETRY DISPLAY
-    # -----------------------------------------------------
+    def set_connected_controls(self, connected):
+        locked = self.opa_fault_latched
+        for w in (self.passive_button, self.active_button,
+                  self.cal_read_button, self.cal_apply_button,
+                  self.tref_now_button, self.send_raw_button,
+                  self.command_input, self.zero_button):
+            w.setEnabled(connected)
+        self.setpoint_slider.setEnabled(connected and not locked)
+        self.setpoint_spin.setEnabled(connected and not locked)
+        self.upload_button.setEnabled(connected and not locked)
 
     def reset_telemetry_display(self):
-        self.temperature_display.setText("--.-- °C")
-        self.gradient_display.setText("--.-- °C/s")
+        for c in (self.card_temp, self.card_grad, self.card_dt,
+                  self.card_corr, self.card_code, self.card_bias):
+            c.set("--", "")
 
-        self.calibration_status.setText("Unknown")
-        self.calibration_status.setStyleSheet(
-            "color: gray; font-weight: bold;"
-        )
-
+        self.mode_badge.setText("Mode: --")
+        self.mode_badge.setStyleSheet(badge("", GRAY))
+        self.sensor_badge.setText("Thermistor: --")
+        self.sensor_badge.setStyleSheet(badge("", GRAY))
+        self.calibration_status.setText("V_s: --")
+        self.calibration_status.setStyleSheet(badge("", GRAY))
         self.telemetry_status.setText("Waiting for telemetry")
-        self.telemetry_status.setStyleSheet(
-            "color: gray; font-weight: bold;"
-        )
+        self.telemetry_status.setStyleSheet(badge("", GRAY))
 
         self.last_telemetry_time = None
+        self.device_mode = None
 
         self.opa_present = False
         self.opa_fault_latched = False
@@ -345,101 +707,230 @@ class ControllerGUI(QMainWindow):
         self.opa_enabled = False
         self.update_opa_display()
 
+    def clear_plot(self):
+        self.temp_series.clear()
+        self.bias_series.clear()
+        self.plot_t0 = None
+
+    def add_plot_point(self, temperature, bias):
+        now = time.monotonic()
+        if self.plot_t0 is None:
+            self.plot_t0 = now
+        t = now - self.plot_t0
+
+        self.temp_series.append(QPointF(t, temperature))
+        # Output-off points would stretch the bias axis down to 0 V.
+        if bias is not None:
+            self.bias_series.append(QPointF(t, bias))
+
+        t_min = t - PLOT_WINDOW_SECONDS
+        for s in (self.temp_series, self.bias_series):
+            n = 0
+            while n < s.count() and s.at(n).x() < t_min:
+                n += 1
+            if n:
+                s.removePoints(0, n)
+
+        self.axis_x.setRange(max(0.0, t_min), max(PLOT_WINDOW_SECONDS, t))
+        self.fit_axis(self.axis_temp, self.temp_series, 0.5)
+        self.fit_axis(self.axis_bias, self.bias_series, 0.5)
+
+    @staticmethod
+    def fit_axis(axis, series, min_span):
+        if series.count() == 0:
+            return
+        ys = [series.at(i).y() for i in range(series.count())]
+        lo, hi = min(ys), max(ys)
+        mid = (lo + hi) / 2
+        span = max(hi - lo, min_span) * 1.2
+        axis.setRange(mid - span / 2, mid + span / 2)
+
+    # =====================================================
+    # TELEMETRY
+    # =====================================================
+
     def process_telemetry(self, line):
         """
-        Parse:
-        TELEMETRY,temp,gradient,calibrated,opa_present,
-        fault_latched,fault_active,opa_enabled
+        TELEMETRY,temp,gradient,calibrated,opa_present,fault_latched,
+        fault_active,opa_enabled,mode,setpoint,applied,correction_v,
+        t_ref,therm_mv,therm_ohm,sensor_ok,holding,limited,bias_est_v
         """
-        fields = line.split(",")
-
-        if len(fields) != 8 or fields[0].strip() != "TELEMETRY":
+        f = [x.strip() for x in line.split(",")]
+        if len(f) != TELEMETRY_FIELDS or f[0] != "TELEMETRY":
             self.log_message(f"WARNING: Invalid telemetry message: {line}")
             return
 
         try:
-            temperature = float(fields[1])
-            gradient = float(fields[2])
-            calibrated_value = int(fields[3])
-            opa_present_value = int(fields[4])
-            fault_latched_value = int(fields[5])
-            fault_active_value = int(fields[6])
-            opa_enabled_value = int(fields[7])
+            temperature = float(f[1])
+            gradient = float(f[2])
+            flags = [int(f[i]) for i in (3, 4, 5, 6, 7)]
+            mode = f[8]
+            setpoint = int(f[9])
+            applied = int(f[10])
+            correction = float(f[11])
+            t_ref = float(f[12])
+            therm_mv = float(f[13])
+            therm_ohm = float(f[14])
+            sensor_ok, holding, limited = (int(f[15]), int(f[16]), int(f[17]))
+            bias = float(f[18])
         except ValueError:
             self.log_message(f"WARNING: Invalid telemetry values: {line}")
             return
 
-        if (
-            not math.isfinite(temperature)
-            or not math.isfinite(gradient)
-            or calibrated_value not in (0, 1)
-            or opa_present_value not in (0, 1)
-            or fault_latched_value not in (0, 1)
-            or fault_active_value not in (0, 1)
-            or opa_enabled_value not in (0, 1)
+        calibrated, opa_present, fault_latched, fault_active, opa_enabled = flags
+        if mode not in ("ACTIVE", "PASSIVE") or any(
+            v not in (0, 1) for v in flags + [sensor_ok, holding, limited]
         ):
             self.log_message(f"WARNING: Out-of-range telemetry format: {line}")
             return
 
-        self.temperature_display.setText(
-            f"{temperature:.2f} °C"
-        )
-        self.gradient_display.setText(
-            f"{gradient:+.3f} °C/s"
-        )
-
-        if calibrated_value == 1:
-            self.calibration_status.setText("Calibrated")
-            self.calibration_status.setStyleSheet(
-                "color: green; font-weight: bold;"
-            )
-        else:
-            self.calibration_status.setText("Uncalibrated")
-            self.calibration_status.setStyleSheet(
-                "color: darkorange; font-weight: bold;"
-            )
-
         self.last_telemetry_time = time.monotonic()
         self.telemetry_status.setText("Telemetry active")
-        self.telemetry_status.setStyleSheet(
-            "color: green; font-weight: bold;"
+        self.telemetry_status.setStyleSheet(badge("", GREEN))
+
+        # Mode.
+        if mode != self.device_mode:
+            self.device_mode = mode
+            btn = self.active_button if mode == "ACTIVE" else self.passive_button
+            btn.setChecked(True)
+            self.update_mode_description(mode)
+            self.update_setpoint_display()
+        self.mode_badge.setText(f"Mode: {mode.title()}")
+        self.mode_badge.setStyleSheet(badge("", ACCENT if mode == "ACTIVE" else GRAY))
+
+        # Sensor.
+        sensor_valid = sensor_ok == 1 and temperature > -900
+        if not sensor_valid:
+            self.sensor_badge.setText("Thermistor: FAULT")
+            self.sensor_badge.setStyleSheet(badge("", RED))
+        elif holding:
+            self.sensor_badge.setText("Thermistor: holding")
+            self.sensor_badge.setStyleSheet(badge("", ORANGE))
+        else:
+            self.sensor_badge.setText("Thermistor: OK")
+            self.sensor_badge.setStyleSheet(badge("", GREEN))
+
+        if calibrated:
+            self.calibration_status.setText("V_s measured")
+            self.calibration_status.setStyleSheet(badge("", GREEN))
+        else:
+            self.calibration_status.setText("V_s nominal")
+            self.calibration_status.setStyleSheet(badge("", ORANGE))
+
+        # Cards.
+        ohm_txt = f"{therm_ohm:,.0f} Ω" if therm_ohm > 0 else "-- Ω"
+        if sensor_valid:
+            self.last_temperature = temperature
+            self.card_temp.set(f"{temperature:.2f} °C", f"{therm_mv:.0f} mV · {ohm_txt}")
+            self.card_grad.set(f"{gradient * 60:+.3f} °C/min", f"{gradient:+.4f} °C/s")
+            dt = temperature - t_ref
+            self.card_dt.set(f"{dt:+.2f} °C", f"T_ref = {t_ref:.2f} °C")
+        else:
+            self.card_temp.set("FAULT", f"{therm_mv:.0f} mV", RED)
+            self.card_grad.set("--", "")
+            self.card_dt.set("--", f"T_ref = {t_ref:.2f} °C")
+
+        if mode == "ACTIVE":
+            k = self.device_config["slope"] if self.device_config else None
+            codes = f"{round(correction / k):+d} codes" if k else ""
+            self.card_corr.set(
+                f"{correction:+.2f} V",
+                ("LIMITED · " if limited else "") + codes,
+                ORANGE if limited else TEXT,
+            )
+        else:
+            self.card_corr.set("off", "passive mode", MUTED)
+
+        self.card_code.set(
+            f"{applied}",
+            f"setpoint {setpoint}",
+            ORANGE if (limited and mode == "PASSIVE") else TEXT,
+        )
+        nominal = not (self.device_config and self.device_config["bias_cal"])
+        self.card_bias.set(
+            f"{bias:.2f} V",
+            "nominal slope — calibrate" if nominal else "from calibration",
+            ORANGE if nominal else TEXT,
         )
 
-        self.opa_present = bool(opa_present_value)
-        self.opa_fault_latched = bool(fault_latched_value)
-        self.opa_fault_active = bool(fault_active_value)
-        self.opa_enabled = bool(opa_enabled_value)
+        if sensor_valid:
+            self.add_plot_point(temperature, bias if applied > 0 else None)
+
+        # OPA462.
+        self.opa_present = bool(opa_present)
+        self.opa_fault_latched = bool(fault_latched)
+        self.opa_fault_active = bool(fault_active)
+        self.opa_enabled = bool(opa_enabled)
 
         if self.opa_fault_latched:
             self.setpoint_slider.blockSignals(True)
             self.setpoint_slider.setValue(0)
             self.setpoint_slider.blockSignals(False)
+            self.setpoint_spin.blockSignals(True)
+            self.setpoint_spin.setValue(0)
+            self.setpoint_spin.blockSignals(False)
             self.update_setpoint_display()
-            self.upload_button.setEnabled(False)
-            self.setpoint_slider.setEnabled(False)
-        else:
-            connected = self.serial_port is not None and self.serial_port.is_open
-            self.setpoint_slider.setEnabled(connected)
-            self.upload_button.setEnabled(connected)
 
+        self.set_connected_controls(self.is_connected())
         self.update_opa_display()
 
+    def process_config(self, line):
+        f = line.split(",")
+        if len(f) != 9:
+            self.log_message(f"WARNING: Invalid config message: {line}")
+            return
+        try:
+            cfg = {
+                "vs": float(f[1]), "t_ref": float(f[2]), "k": float(f[3]),
+                "slope": float(f[4]), "offset": float(f[5]),
+                "maxcode": int(f[6]), "bias_cal": int(f[7]) == 1,
+                "vs_measured": int(f[8]) == 1,
+            }
+        except ValueError:
+            self.log_message(f"WARNING: Invalid config values: {line}")
+            return
+
+        self.device_config = cfg
+        self.cal_vs.setValue(cfg["vs"])
+        self.cal_tref.setValue(cfg["t_ref"])
+        self.cal_k.setValue(cfg["k"])
+        self.cal_slope.setValue(cfg["slope"])
+        self.cal_offset.setValue(cfg["offset"])
+        self.cal_maxcode.setValue(cfg["maxcode"])
+
+        notes = []
+        notes.append("V_s measured" if cfg["vs_measured"] else "V_s is the 3.3 V nominal")
+        notes.append(
+            "HV slope calibrated" if cfg["bias_cal"]
+            else "HV slope is the nominal placeholder"
+        )
+        color = GREEN if (cfg["vs_measured"] and cfg["bias_cal"]) else ORANGE
+        self.cal_flags.setText(" · ".join(notes))
+        self.cal_flags.setStyleSheet(f"color: {color}; font-size: 12px;")
+
+        self.setpoint_slider.setMaximum(cfg["maxcode"])
+        self.setpoint_spin.setMaximum(cfg["maxcode"])
+        self.axis_bias.setTitleText("V" if cfg["bias_cal"] else "V (nominal)")
+        self.update_setpoint_display()
+
     def update_opa_display(self):
-        if not self.opa_present:
-            self.opa_status.setText("OPA462 not present")
+        connected = self.is_connected()
+
+        def status(text, color, size=16):
+            self.opa_status.setText(text)
             self.opa_status.setStyleSheet(
-                "font-size: 18px; font-weight: bold; color: gray;"
+                f"font-size: {size}px; font-weight: 700; color: {color};"
             )
+
+        if not self.opa_present:
+            status("OPA462 not present", GRAY)
             self.opa_fault_detail.setText(
                 "Prototype B: OPA462 protection is not installed."
             )
-            self.opa_enable_button.setText("OPA462 Unavailable")
+            self.opa_enable_button.setText("OPA462 unavailable")
             self.opa_enable_button.setEnabled(False)
         elif self.opa_fault_active:
-            self.opa_status.setText("OPA462 FAULT ACTIVE")
-            self.opa_status.setStyleSheet(
-                "font-size: 18px; font-weight: bold; color: red;"
-            )
+            status("OPA462 FAULT ACTIVE", RED)
             self.opa_fault_detail.setText(
                 "The status flag is asserted. The amplifier is disabled "
                 "and the DAC setpoint is forced to zero."
@@ -447,148 +938,66 @@ class ControllerGUI(QMainWindow):
             self.opa_enable_button.setText("Waiting for fault to clear")
             self.opa_enable_button.setEnabled(False)
         elif self.opa_fault_latched:
-            self.opa_status.setText("FAULT CLEARED — RE-ENABLE REQUIRED")
-            self.opa_status.setStyleSheet(
-                "font-size: 17px; font-weight: bold; color: darkorange;"
-            )
+            status("FAULT CLEARED — RE-ENABLE REQUIRED", ORANGE, 14)
             self.opa_fault_detail.setText(
                 "The physical fault flag is inactive, but the fault remains "
                 "latched. Press Re-enable to restore amplifier operation. "
                 "The DAC will remain at zero."
             )
             self.opa_enable_button.setText("Re-enable OPA462")
-            self.opa_enable_button.setEnabled(
-                self.serial_port is not None and self.serial_port.is_open
-            )
+            self.opa_enable_button.setEnabled(connected)
         elif self.opa_enabled:
-            self.opa_status.setText("OPA462 ENABLED")
-            self.opa_status.setStyleSheet(
-                "font-size: 18px; font-weight: bold; color: green;"
-            )
+            status("OPA462 ENABLED", GREEN)
             self.opa_fault_detail.setText("No fault is currently reported.")
-            self.opa_enable_button.setText("OPA462 Enabled")
+            self.opa_enable_button.setText("OPA462 enabled")
             self.opa_enable_button.setEnabled(False)
         else:
-            self.opa_status.setText("OPA462 DISABLED")
-            self.opa_status.setStyleSheet(
-                "font-size: 18px; font-weight: bold; color: gray;"
-            )
+            status("OPA462 DISABLED", GRAY)
             self.opa_fault_detail.setText(
                 "The amplifier is disabled. Enable it when ready."
             )
             self.opa_enable_button.setText("Enable OPA462")
-            self.opa_enable_button.setEnabled(
-                self.serial_port is not None and self.serial_port.is_open
-            )
-
-    def request_opa_enable(self):
-        if not self.serial_port or not self.serial_port.is_open:
-            self.log_message("ERROR: Not connected.")
-            return
-
-        if self.opa_fault_active:
-            self.log_message(
-                "Enable request blocked: OPA462 fault is still active."
-            )
-            return
-
-        try:
-            self.serial_port.write(b"ENABLE\n")
-            self.log_message("TX -> ESP32: ENABLE")
-            self.opa_enable_button.setEnabled(False)
-        except (serial.SerialException, OSError) as error:
-            self.log_message(f"TRANSMISSION ERROR: {error}")
-            self.disconnect_serial()
+            self.opa_enable_button.setEnabled(connected)
 
     def update_telemetry_health(self):
         if self.last_telemetry_time is None:
             return
-
-        age = time.monotonic() - self.last_telemetry_time
-
-        if age > TELEMETRY_TIMEOUT_SECONDS:
+        if time.monotonic() - self.last_telemetry_time > TELEMETRY_TIMEOUT_SECONDS:
             self.telemetry_status.setText("Telemetry stale")
-            self.telemetry_status.setStyleSheet(
-                "color: red; font-weight: bold;"
-            )
+            self.telemetry_status.setStyleSheet(badge("", RED))
 
-    def update_demo_telemetry(self):
-        """Generate illustrative telemetry while demo mode is connected."""
-        if not self.demo_mode or not self.serial_port:
-            return
-
-        now = time.monotonic()
-
-        if now - self.last_demo_telemetry_time < (
-            TELEMETRY_DEMO_INTERVAL_MS / 1000.0
-        ):
-            return
-
-        self.last_demo_telemetry_time = now
-
-        if self.demo_start_time is None:
-            self.demo_start_time = now
-
-        elapsed = now - self.demo_start_time
-
-        # Illustrative temperature waveform, not a thermistor model.
-        temperature = 25.0 + 1.5 * math.sin(elapsed / 12.0)
-        gradient = (1.5 / 12.0) * math.cos(elapsed / 12.0)
-
-        self.process_telemetry(
-            f"TELEMETRY,{temperature:.3f},{gradient:.5f},0,1,0,0,"
-            f"{int(self.demo_opa_enabled)}"
-        )
-
-    # -----------------------------------------------------
+    # =====================================================
     # SERIAL PORT MANAGEMENT
-    # -----------------------------------------------------
+    # =====================================================
+
+    def is_connected(self):
+        return self.serial_port is not None and self.serial_port.is_open
 
     def refresh_ports(self):
         current_port = self.port_selector.currentData()
-
         self.port_selector.clear()
-
         ports = serial.tools.list_ports.comports()
-
         for port in ports:
-            self.port_selector.addItem(
-                f"{port.device} - {port.description}",
-                port.device
-            )
-
+            self.port_selector.addItem(f"{port.device} - {port.description}", port.device)
         if current_port:
             index = self.port_selector.findData(current_port)
             if index >= 0:
                 self.port_selector.setCurrentIndex(index)
-
         if not ports:
-            self.port_selector.addItem(
-                "No ports detected",
-                None
-            )
+            self.port_selector.addItem("No ports detected", None)
 
     def demo_mode_changed(self, state):
         if self.serial_port:
             self.disconnect_serial()
-
-        self.demo_mode = (
-            state == Qt.CheckState.Checked.value
-        )
-
+        self.demo_mode = state == Qt.CheckState.Checked.value
         self.port_selector.setEnabled(not self.demo_mode)
         self.refresh_button.setEnabled(not self.demo_mode)
-
-        self.demo_start_time = None
         self.reset_telemetry_display()
-
         if self.demo_mode:
-            self.log_message(
-                "Demo mode selected. No physical ESP32 required."
-            )
+            self.log_message("Demo mode selected. A simulated controller will be used.")
 
     def toggle_connection(self):
-        if self.serial_port and self.serial_port.is_open:
+        if self.is_connected():
             self.disconnect_serial()
         else:
             self.connect_serial()
@@ -596,61 +1005,37 @@ class ControllerGUI(QMainWindow):
     def connect_serial(self):
         try:
             if self.demo_mode:
-                # PySerial loopback: transmitted data is echoed
-                # back to the application.
-                self.serial_port = serial.serial_for_url(
-                    "loop://",
-                    baudrate=BAUD_RATE,
-                    timeout=0,
-                    write_timeout=1
-                )
-
-                self.log_message("Demo serial connection opened.")
-
+                self.serial_port = DemoDevice()
+                self.log_message("Demo controller connected.")
             else:
                 port = self.port_selector.currentData()
-
                 if not port:
-                    self.log_message(
-                        "ERROR: No COM port selected."
-                    )
+                    self.log_message("ERROR: No COM port selected.")
                     return
-
                 self.serial_port = serial.Serial(
-                    port=port,
-                    baudrate=BAUD_RATE,
-                    timeout=0,
-                    write_timeout=1
+                    port=port, baudrate=BAUD_RATE, timeout=0, write_timeout=1
                 )
-
-                self.log_message(
-                    f"Connected to {port}."
-                )
+                self.log_message(f"Connected to {port}.")
 
             self.rx_buffer.clear()
             self.reset_telemetry_display()
+            self.clear_plot()
 
             self.connection_status.setText("Connected")
-            self.connection_status.setStyleSheet(
-                "color: green; font-weight: bold;"
-            )
-
+            self.connection_status.setStyleSheet(badge("", GREEN))
             self.connect_button.setText("Disconnect")
-            self.upload_button.setEnabled(True)
-            self.setpoint_slider.setEnabled(True)
-            self.update_opa_display()
-
             self.port_selector.setEnabled(False)
             self.refresh_button.setEnabled(False)
+            self.demo_checkbox.setEnabled(False)
+            self.set_connected_controls(True)
+            self.update_opa_display()
 
-            if self.demo_mode:
-                self.demo_start_time = time.monotonic()
-                self.last_demo_telemetry_time = 0.0
+            # The ESP32 may reset on connect; ask again shortly after.
+            self.send_command("GET CONFIG", log=False)
+            QTimer.singleShot(1500, lambda: self.send_command("GET CONFIG", log=False))
 
         except (serial.SerialException, OSError) as error:
-            self.log_message(
-                f"CONNECTION ERROR: {error}"
-            )
+            self.log_message(f"CONNECTION ERROR: {error}")
             self.disconnect_serial()
 
     def disconnect_serial(self):
@@ -660,136 +1045,123 @@ class ControllerGUI(QMainWindow):
                     self.serial_port.close()
             except (serial.SerialException, OSError):
                 pass
-
         self.serial_port = None
 
         self.connection_status.setText("Disconnected")
-        self.connection_status.setStyleSheet(
-            "color: red; font-weight: bold;"
-        )
-
+        self.connection_status.setStyleSheet(badge("", RED))
         self.connect_button.setText("Connect")
-        self.upload_button.setEnabled(False)
-        self.opa_enable_button.setEnabled(False)
-        self.setpoint_slider.setEnabled(False)
-
         self.port_selector.setEnabled(not self.demo_mode)
         self.refresh_button.setEnabled(not self.demo_mode)
+        self.demo_checkbox.setEnabled(True)
+        self.set_connected_controls(False)
+        self.opa_enable_button.setEnabled(False)
 
-        self.demo_start_time = None
         self.reset_telemetry_display()
-
         self.log_message("Disconnected.")
 
-    # -----------------------------------------------------
-    # DAC COMMAND TRANSMISSION
-    # -----------------------------------------------------
+    # =====================================================
+    # COMMAND TRANSMISSION
+    # =====================================================
+
+    def send_command(self, command, log=True):
+        if not self.is_connected():
+            if log:
+                self.log_message("ERROR: Not connected.")
+            return False
+        try:
+            self.serial_port.write(f"{command}\n".encode("ascii"))
+            if log:
+                self.log_message(f"TX -> ESP32: {command}")
+            return True
+        except (serial.SerialException, OSError) as error:
+            self.log_message(f"TRANSMISSION ERROR: {error}")
+            self.disconnect_serial()
+            return False
 
     def send_dac_command(self):
-        if not self.serial_port or not self.serial_port.is_open:
-            self.log_message("ERROR: Not connected.")
+        self.send_command(str(self.setpoint_slider.value()))
+
+    def send_zero(self):
+        self.setpoint_slider.setValue(0)
+        self.send_command("0")
+
+    def request_mode(self, mode):
+        # Button state is confirmed by telemetry.
+        if not self.send_command(f"MODE {mode}"):
+            btn = self.active_button if self.device_mode == "ACTIVE" else self.passive_button
+            btn.setChecked(True)
             return
+        self.update_mode_description(mode)
 
-        code = self.setpoint_slider.value()
-        command = f"{code}\n"
+    def request_opa_enable(self):
+        if self.opa_fault_active:
+            self.log_message("Enable request blocked: OPA462 fault is still active.")
+            return
+        if self.send_command("ENABLE"):
+            self.opa_enable_button.setEnabled(False)
 
-        try:
-            self.serial_port.write(command.encode("ascii"))
+    def apply_calibration(self):
+        cfg = self.device_config or {}
+        sent = 0
 
-            self.log_message(
-                f"TX -> ESP32: {code}"
-            )
+        def changed(key, value, tol):
+            return key not in cfg or abs(cfg[key] - value) > tol
 
-        except (serial.SerialException, OSError) as error:
-            self.log_message(
-                f"TRANSMISSION ERROR: {error}"
-            )
-            self.disconnect_serial()
+        if changed("vs", self.cal_vs.value(), 5e-5):
+            sent += self.send_command(f"SET VS {self.cal_vs.value():.4f}")
+        if changed("t_ref", self.cal_tref.value(), 5e-3):
+            sent += self.send_command(f"TREF {self.cal_tref.value():.2f}")
+        if changed("k", self.cal_k.value(), 5e-5):
+            sent += self.send_command(f"SET K {self.cal_k.value():.4f}")
+        if changed("slope", self.cal_slope.value(), 5e-8):
+            sent += self.send_command(f"SET SLOPE {self.cal_slope.value():.7f}")
+        if changed("offset", self.cal_offset.value(), 5e-4):
+            sent += self.send_command(f"SET OFFSET {self.cal_offset.value():.3f}")
+        if cfg.get("maxcode") != self.cal_maxcode.value():
+            sent += self.send_command(f"SET MAXCODE {self.cal_maxcode.value()}")
 
-    # -----------------------------------------------------
+        if not sent:
+            self.log_message("Calibration unchanged; nothing sent.")
+
+    def send_raw_command(self):
+        text = self.command_input.text().strip()
+        if text and self.send_command(text):
+            self.command_input.clear()
+
+    # =====================================================
     # SERIAL DATA RECEPTION
-    # -----------------------------------------------------
+    # =====================================================
 
     def read_serial(self):
-        if not self.serial_port or not self.serial_port.is_open:
+        if not self.is_connected():
             return
 
         try:
             available = self.serial_port.in_waiting
-
             if available:
-                self.rx_buffer.extend(
-                    self.serial_port.read(available)
-                )
+                self.rx_buffer.extend(self.serial_port.read(available))
 
             while b"\n" in self.rx_buffer:
-                raw_line, _, remaining = (
-                    self.rx_buffer.partition(b"\n")
-                )
-
+                raw_line, _, remaining = self.rx_buffer.partition(b"\n")
                 self.rx_buffer = bytearray(remaining)
-
-                line = raw_line.decode(
-                    "utf-8",
-                    errors="replace"
-                ).strip()
-
-                if not line:
-                    continue
-
-                if self.demo_mode:
-                    self.process_demo_response(line)
-                else:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
                     self.process_response(line)
 
         except (serial.SerialException, OSError) as error:
-            self.log_message(
-                f"RECEIVE ERROR: {error}"
-            )
+            self.log_message(f"RECEIVE ERROR: {error}")
             self.disconnect_serial()
 
-        # Demo telemetry is generated independently of loopback RX.
-        self.update_demo_telemetry()
         self.update_telemetry_health()
 
-    def process_demo_response(self, line):
-        # Simulate the ESP32 response to an enable request.
-        if line == "ENABLE":
-            self.demo_opa_enabled = True
-            self.process_response("OPA462_ENABLED")
-            return
-
-        # The loopback connection echoes numeric DAC commands.
-        if not re.fullmatch(r"\d+", line):
-            self.process_response(line)
-            return
-
-        code = int(line)
-
-        if not 0 <= code <= DAC_MAX_CODE:
-            self.log_message(
-                "Demo device received invalid DAC code."
-            )
-            return
-
-        voltage = code_to_voltage(code)
-
-        self.log_message(
-            f"RX <- Demo device: Code {code} received."
-        )
-
-        simulated_response = (
-            f"Code: {code} | Expected output: "
-            f"{voltage:.5f} V"
-        )
-
-        self.process_response(simulated_response)
-
     def process_response(self, line):
-        # Telemetry is parsed separately and is not added to the
-        # serial log on every update, avoiding a rapidly growing log.
+        # Telemetry is not logged, avoiding a rapidly growing log.
         if line.startswith("TELEMETRY,"):
             self.process_telemetry(line)
+            return
+
+        if line.startswith("CONFIG,"):
+            self.process_config(line)
             return
 
         if line == "OPA462_ENABLED":
@@ -801,33 +1173,21 @@ class ControllerGUI(QMainWindow):
             self.update_opa_display()
             return
 
-        self.log_message(
-            f"RX <- ESP32: {line}"
-        )
+        self.log_message(f"RX <- ESP32: {line}")
 
-        match = re.search(
-            r"Code:\s*(\d+)\s*\|\s*Expected output:\s*([0-9.]+)\s*V",
-            line
-        )
-
+        match = re.search(r"Code:\s*(\d+)\s*\|.*Applied:\s*(\d+)", line)
         if match:
-            code = int(match.group(1))
-            voltage = float(match.group(2))
-
-            self.code_display.setText(
-                f"Last uploaded DAC code: {code}"
-            )
-
             self.log_message(
-                f"ESP32 reports nominal output: {voltage:.5f} V"
+                f"Setpoint {match.group(1)} accepted; DAC now at code {match.group(2)}."
             )
 
-    # -----------------------------------------------------
+    # =====================================================
     # GENERAL
-    # -----------------------------------------------------
+    # =====================================================
 
     def log_message(self, message):
-        self.serial_log.appendPlainText(message)
+        stamp = time.strftime("%H:%M:%S")
+        self.serial_log.appendPlainText(f"[{stamp}] {message}")
 
     def closeEvent(self, event):
         self.disconnect_serial()
@@ -836,6 +1196,7 @@ class ControllerGUI(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    apply_dark_theme(app)
 
     window = ControllerGUI()
     window.showMaximized()
