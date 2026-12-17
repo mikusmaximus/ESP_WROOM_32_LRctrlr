@@ -122,4 +122,18 @@ namespace SerialProtocol
             }
         }
     }
+
+    void sendTelemetry(
+        float temperature,
+        float gradient,
+        bool calibrated
+    )
+    {
+        Serial.printf(
+            "TELEMETRY,%.3f,%.3f,%u\n",
+            temperature,
+            gradient,
+            calibrated ? 1U : 0U
+        );
+    }
 }

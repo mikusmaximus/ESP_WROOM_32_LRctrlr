@@ -1,22 +1,29 @@
 #include <Arduino.h>
 
 #include "config.h"
-#include "hardware/GPIO.h"
+#include "hardware/gpio.h"
 #include "DAC/DAC.h"
 #include "COM/serialCOM.h"
+#include "ADCTherm/ADCTherm.h"
 
-// CONTROL LOOP TIMING
+// CONTROL LOOP
 static uint32_t lastControlLoopTime = 0;
 
-// Future periodic control tasks will go here.
 void controlLoop()
 {
-    // Placeholder for:
-    // - Thermistor acquisition and temperature processing
+    // Acquire a new thermistor measurement.
+    Thermistor::update();
+
+    // Future control-loop operations:
+    // - Temperature compensation
     // - OPA462 status monitoring
-    // - OPA462 enable control
-    // - Future regulation and safety logic
+    // - Additional system monitoring
 }
+
+// TELEMETRY CONFIGURATION
+constexpr uint32_t TELEMETRY_PERIOD_MS = 200;
+
+static uint32_t lastTelemetryTime = 0;
 
 // SYSTEM INITIALIZATION
 void setup()
@@ -27,10 +34,10 @@ void setup()
     Serial.println();
     Serial.println("=== ESP32 CONTROLLER ===");
 
-    // Initialize GPIO.
     GPIO::initialize(DEFAULT_PROTOTYPE_MODE);
 
-    // Initialize the DAC and verify I2C communication.
+    Thermistor::initialize();
+
     if (!DAC::initialize())
     {
         Serial.println("ERROR: DAC initialization failed.");
@@ -42,7 +49,6 @@ void setup()
 
     Serial.println("DAC detected at 0x4C.");
 
-    // Initialize the DAC output to zero.
     if (!DAC::write(0))
     {
         Serial.println("ERROR: Failed to initialize DAC output.");
@@ -54,29 +60,42 @@ void setup()
 
     Serial.println("DAC initialized. Output set to 0 V.");
 
-    // Initialize the serial command parser.
     SerialProtocol::initialize();
+
+    uint32_t currentTime = millis();
+
+    lastControlLoopTime = currentTime;
+    lastTelemetryTime = currentTime;
 
     Serial.println();
     Serial.println("Enter a DAC code from 0 to 65535.");
-
-    // Start the periodic control-loop schedule.
-    lastControlLoopTime = millis();
 }
 
-// MAIN EXECUTION LOOP
+// MAIN LOOP
 void loop()
 {
-    // Service serial communication continuously.
+    // Process serial communication continuously.
     SerialProtocol::update();
 
-    // Execute periodic control tasks every 10 ms.
     uint32_t currentTime = millis();
 
+    // Execute the control loop every 10 ms.
     if (currentTime - lastControlLoopTime >= CONTROL_LOOP_PERIOD_MS)
     {
         lastControlLoopTime = currentTime;
 
         controlLoop();
+    }
+
+    // Transmit telemetry every 200 ms (5 Hz).
+    if (currentTime - lastTelemetryTime >= TELEMETRY_PERIOD_MS)
+    {
+        lastTelemetryTime = currentTime;
+
+        SerialProtocol::sendTelemetry(
+            Thermistor::getTemperatureEstimate(),
+            Thermistor::getTemperatureGradient(),
+            Thermistor::isTemperatureCalibrated()
+        );
     }
 }

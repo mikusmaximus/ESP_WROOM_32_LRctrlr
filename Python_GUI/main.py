@@ -1,5 +1,7 @@
 import sys
 import re
+import math
+import time
 import serial
 import serial.tools.list_ports
 
@@ -23,6 +25,10 @@ BAUD_RATE = 115200
 DAC_MAX_CODE = 65535
 DAC_REFERENCE_VOLTAGE = 2.5
 
+# GUI telemetry supervision.
+TELEMETRY_TIMEOUT_SECONDS = 1.5
+TELEMETRY_DEMO_INTERVAL_MS = 200
+
 
 def code_to_voltage(code):
     """Calculate the nominal DAC output for a 16-bit DAC code."""
@@ -34,15 +40,20 @@ class ControllerGUI(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("ESP32 Controller")
-        self.resize(800, 650)
+        self.resize(800, 760)
 
         self.serial_port = None
         self.rx_buffer = bytearray()
         self.demo_mode = False
 
+        self.last_telemetry_time = None
+        self.demo_start_time = None
+        self.last_demo_telemetry_time = 0.0
+
         self.build_interface()
         self.refresh_ports()
         self.update_setpoint_display()
+        self.reset_telemetry_display()
 
         self.serial_timer = QTimer(self)
         self.serial_timer.timeout.connect(self.read_serial)
@@ -162,6 +173,67 @@ class ControllerGUI(QMainWindow):
         main_layout.addWidget(dac_box)
 
         # -------------------------------------------------
+        # THERMISTOR MONITORING
+        # -------------------------------------------------
+
+        thermistor_box = QGroupBox("Thermistor Monitoring")
+        thermistor_layout = QVBoxLayout(thermistor_box)
+
+        status_layout = QHBoxLayout()
+        status_layout.addWidget(QLabel("Calibration status:"))
+
+        self.calibration_status = QLabel("Unknown")
+        self.calibration_status.setStyleSheet(
+            "color: gray; font-weight: bold;"
+        )
+        status_layout.addWidget(self.calibration_status)
+        status_layout.addStretch()
+
+        self.telemetry_status = QLabel("Waiting for telemetry")
+        self.telemetry_status.setStyleSheet(
+            "color: gray; font-weight: bold;"
+        )
+        status_layout.addWidget(self.telemetry_status)
+
+        values_layout = QHBoxLayout()
+
+        temperature_column = QVBoxLayout()
+        temperature_title = QLabel("Temperature")
+        temperature_title.setAlignment(Qt.AlignCenter)
+        temperature_title.setStyleSheet("color: gray;")
+
+        self.temperature_display = QLabel("--.-- °C")
+        self.temperature_display.setAlignment(Qt.AlignCenter)
+        self.temperature_display.setStyleSheet(
+            "font-size: 30px; font-weight: bold;"
+        )
+
+        temperature_column.addWidget(temperature_title)
+        temperature_column.addWidget(self.temperature_display)
+
+        gradient_column = QVBoxLayout()
+        gradient_title = QLabel("Temperature gradient")
+        gradient_title.setAlignment(Qt.AlignCenter)
+        gradient_title.setStyleSheet("color: gray;")
+
+        self.gradient_display = QLabel("--.-- °C/s")
+        self.gradient_display.setAlignment(Qt.AlignCenter)
+        self.gradient_display.setStyleSheet(
+            "font-size: 30px; font-weight: bold;"
+        )
+
+        gradient_column.addWidget(gradient_title)
+        gradient_column.addWidget(self.gradient_display)
+
+        values_layout.addLayout(temperature_column)
+        values_layout.addLayout(gradient_column)
+
+        thermistor_layout.addLayout(status_layout)
+        thermistor_layout.addLayout(values_layout)
+
+        main_layout.addWidget(thermistor_box)
+
+        # -------------------------------------------------
         # SERIAL COMMUNICATION LOG
         # -------------------------------------------------
 
@@ -205,6 +277,116 @@ class ControllerGUI(QMainWindow):
         )
 
     # -----------------------------------------------------
+    # THERMISTOR TELEMETRY DISPLAY
+    # -----------------------------------------------------
+
+    def reset_telemetry_display(self):
+        self.temperature_display.setText("--.-- °C")
+        self.gradient_display.setText("--.-- °C/s")
+
+        self.calibration_status.setText("Unknown")
+        self.calibration_status.setStyleSheet(
+            "color: gray; font-weight: bold;"
+        )
+
+        self.telemetry_status.setText("Waiting for telemetry")
+        self.telemetry_status.setStyleSheet(
+            "color: gray; font-weight: bold;"
+        )
+
+        self.last_telemetry_time = None
+
+    def process_telemetry(self, line):
+        """
+        Parse:
+        TELEMETRY,<temperature_C>,<gradient_C_per_s>,<calibrated_0_or_1>
+        """
+        fields = line.split(",")
+
+        if len(fields) != 4 or fields[0].strip() != "TELEMETRY":
+            self.log_message(f"WARNING: Invalid telemetry message: {line}")
+            return
+
+        try:
+            temperature = float(fields[1])
+            gradient = float(fields[2])
+            calibrated_value = int(fields[3])
+        except ValueError:
+            self.log_message(f"WARNING: Invalid telemetry values: {line}")
+            return
+
+        if (
+            not math.isfinite(temperature)
+            or not math.isfinite(gradient)
+            or calibrated_value not in (0, 1)
+        ):
+            self.log_message(f"WARNING: Out-of-range telemetry format: {line}")
+            return
+
+        self.temperature_display.setText(
+            f"{temperature:.2f} °C"
+        )
+        self.gradient_display.setText(
+            f"{gradient:+.3f} °C/s"
+        )
+
+        if calibrated_value == 1:
+            self.calibration_status.setText("Calibrated")
+            self.calibration_status.setStyleSheet(
+                "color: green; font-weight: bold;"
+            )
+        else:
+            self.calibration_status.setText("Uncalibrated")
+            self.calibration_status.setStyleSheet(
+                "color: darkorange; font-weight: bold;"
+            )
+
+        self.last_telemetry_time = time.monotonic()
+        self.telemetry_status.setText("Telemetry active")
+        self.telemetry_status.setStyleSheet(
+            "color: green; font-weight: bold;"
+        )
+
+    def update_telemetry_health(self):
+        if self.last_telemetry_time is None:
+            return
+
+        age = time.monotonic() - self.last_telemetry_time
+
+        if age > TELEMETRY_TIMEOUT_SECONDS:
+            self.telemetry_status.setText("Telemetry stale")
+            self.telemetry_status.setStyleSheet(
+                "color: red; font-weight: bold;"
+            )
+
+    def update_demo_telemetry(self):
+        """Generate illustrative telemetry while demo mode is connected."""
+        if not self.demo_mode or not self.serial_port:
+            return
+
+        now = time.monotonic()
+
+        if now - self.last_demo_telemetry_time < (
+            TELEMETRY_DEMO_INTERVAL_MS / 1000.0
+        ):
+            return
+
+        self.last_demo_telemetry_time = now
+
+        if self.demo_start_time is None:
+            self.demo_start_time = now
+
+        elapsed = now - self.demo_start_time
+
+        # Illustrative temperature waveform, not a thermistor model.
+        temperature = 25.0 + 1.5 * math.sin(elapsed / 12.0)
+        gradient = (1.5 / 12.0) * math.cos(elapsed / 12.0)
+
+        self.process_telemetry(
+            f"TELEMETRY,{temperature:.3f},{gradient:.5f},0"
+        )
+
+    # -----------------------------------------------------
     # SERIAL PORT MANAGEMENT
     # -----------------------------------------------------
 
@@ -242,6 +424,9 @@ class ControllerGUI(QMainWindow):
 
         self.port_selector.setEnabled(not self.demo_mode)
         self.refresh_button.setEnabled(not self.demo_mode)
+
+        self.demo_start_time = None
+        self.reset_telemetry_display()
 
         if self.demo_mode:
             self.log_message(
@@ -289,6 +474,7 @@ class ControllerGUI(QMainWindow):
                 )
 
             self.rx_buffer.clear()
+            self.reset_telemetry_display()
 
             self.connection_status.setText("Connected")
             self.connection_status.setStyleSheet(
@@ -300,6 +486,10 @@ class ControllerGUI(QMainWindow):
 
             self.port_selector.setEnabled(False)
             self.refresh_button.setEnabled(False)
+
+            if self.demo_mode:
+                self.demo_start_time = time.monotonic()
+                self.last_demo_telemetry_time = 0.0
 
         except (serial.SerialException, OSError) as error:
             self.log_message(
@@ -327,6 +517,9 @@ class ControllerGUI(QMainWindow):
 
         self.port_selector.setEnabled(not self.demo_mode)
         self.refresh_button.setEnabled(not self.demo_mode)
+
+        self.demo_start_time = None
+        self.reset_telemetry_display()
 
         self.log_message("Disconnected.")
 
@@ -397,14 +590,16 @@ class ControllerGUI(QMainWindow):
             )
             self.disconnect_serial()
 
+        # Demo telemetry is generated independently of loopback RX.
+        self.update_demo_telemetry()
+        self.update_telemetry_health()
+
     def process_demo_response(self, line):
         # The loopback connection echoes the transmitted code.
         # Simulate the response produced by the actual ESP32 firmware.
 
         if not re.fullmatch(r"\d+", line):
-            self.log_message(
-                f"RX <- Demo device: {line}"
-            )
+            self.process_response(line)
             return
 
         code = int(line)
@@ -429,6 +624,12 @@ class ControllerGUI(QMainWindow):
         self.process_response(simulated_response)
 
     def process_response(self, line):
+        # Telemetry is parsed separately and is not added to the
+        # serial log on every update, avoiding a rapidly growing log.
+        if line.startswith("TELEMETRY,"):
+            self.process_telemetry(line)
+            return
+
         self.log_message(
             f"RX <- ESP32: {line}"
         )
