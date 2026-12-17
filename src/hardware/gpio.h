@@ -9,8 +9,11 @@ namespace GPIO
 
     void setPrototypeMode(PrototypeMode mode);
 
-    void setOPA462Enable(bool enabled);
+    // Returns true if the requested state was applied.
+    // HIGH enables the OPA462; LOW disables it.
+    bool setOPA462Enable(bool enabled);
 
+    // Returns true when the active-LOW fault flag is asserted.
     bool readOPA462Status();
 
     uint16_t readThermistorADC();

@@ -7,63 +7,77 @@ namespace GPIO
 {
     static PrototypeMode currentMode = DEFAULT_PROTOTYPE_MODE;
 
-
     void initialize(PrototypeMode mode)
     {
         currentMode = mode;
 
-        // Thermistor analog input
         pinMode(PIN_THERMISTOR, INPUT);
 
         // DAC RESET: active-low, HIGH releases reset.
         pinMode(PIN_DAC_RESET, OUTPUT);
         digitalWrite(PIN_DAC_RESET, HIGH);
 
-        // DAC LDAC: active-low.
-        // Holding LOW allows immediate DAC updates.
+        // DAC LDAC: active-low; LOW enables immediate updates.
         pinMode(PIN_DAC_LDAC, OUTPUT);
         digitalWrite(PIN_DAC_LDAC, LOW);
 
-        // OPA462 status input.
-        // GPIO34 has no internal pull-up/down.
+        // Status Flag is externally pulled up to 3.3 V.
         pinMode(PIN_OPA462_STATUS, INPUT);
 
-        // Do not drive OPA462 enable until its
-        // electrical interface has been verified.
-        pinMode(PIN_OPA462_ENABLE, INPUT);
+        if (currentMode == PrototypeMode::PROTOTYPE_A)
+        {
+            // Preload LOW, then configure output: disabled at startup.
+            digitalWrite(PIN_OPA462_ENABLE, LOW);
+            pinMode(PIN_OPA462_ENABLE, OUTPUT);
+        }
+        else
+        {
+            // Prototype B has no OPA462.
+            pinMode(PIN_OPA462_ENABLE, INPUT);
+        }
     }
-
 
     void setPrototypeMode(PrototypeMode mode)
     {
         currentMode = mode;
-
-        // Keep OPA462 pins undriven in both modes.
         pinMode(PIN_OPA462_STATUS, INPUT);
-        pinMode(PIN_OPA462_ENABLE, INPUT);
+
+        if (currentMode == PrototypeMode::PROTOTYPE_A)
+        {
+            digitalWrite(PIN_OPA462_ENABLE, LOW);
+            pinMode(PIN_OPA462_ENABLE, OUTPUT);
+        }
+        else
+        {
+            pinMode(PIN_OPA462_ENABLE, INPUT);
+        }
     }
 
-
-    void setOPA462Enable(bool enabled)
+    bool setOPA462Enable(bool enabled)
     {
         if (currentMode != PrototypeMode::PROTOTYPE_A)
-            return;
+            return false;
 
-        // Intentionally not implemented.
-        // E/D polarity and electrical levels must
-        // be verified before configuring this pin.
-        (void)enabled;
+        // A live fault always blocks an enable request.
+        if (enabled && readOPA462Status())
+            return false;
+
+        digitalWrite(
+            PIN_OPA462_ENABLE,
+            enabled ? HIGH : LOW
+        );
+
+        return true;
     }
-
 
     bool readOPA462Status()
     {
         if (currentMode != PrototypeMode::PROTOTYPE_A)
             return false;
 
-        return digitalRead(PIN_OPA462_STATUS);
+        // Status Flag is active LOW.
+        return digitalRead(PIN_OPA462_STATUS) == LOW;
     }
-
 
     uint16_t readThermistorADC()
     {

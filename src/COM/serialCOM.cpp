@@ -2,20 +2,22 @@
 
 #include <Arduino.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "config.h"
 #include "DAC/DAC.h"
 
 namespace SerialProtocol
 {
-    // Maximum number of characters stored in one command.
     constexpr size_t COMMAND_BUFFER_SIZE = 24;
 
     static char commandBuffer[COMMAND_BUFFER_SIZE];
     static size_t bufferIndex = 0;
     static bool bufferOverflow = false;
 
-    // Reset the parser after a complete command.
+    static bool dacFaultLocked = false;
+    static EnableRequestHandler enableRequestHandler = nullptr;
+
     static void resetBuffer()
     {
         bufferIndex = 0;
@@ -23,15 +25,11 @@ namespace SerialProtocol
         commandBuffer[0] = '\0';
     }
 
-    // Validate and execute a complete command.
     static void processCommand()
     {
         if (bufferOverflow)
         {
-            Serial.println(
-                "ERROR: Enter an integer from 0 to 65535."
-            );
-
+            Serial.println("ERROR: Invalid or oversized command.");
             resetBuffer();
             return;
         }
@@ -41,11 +39,29 @@ namespace SerialProtocol
 
         commandBuffer[bufferIndex] = '\0';
 
-        char *endPointer = nullptr;
+        // Explicit user request to enable/re-enable the OPA462.
+        if (strcmp(commandBuffer, "ENABLE") == 0)
+        {
+            if (enableRequestHandler != nullptr &&
+                enableRequestHandler())
+            {
+                Serial.println("OPA462_ENABLED");
+            }
+            else
+            {
+                Serial.println(
+                    "ERROR: OPA462 enable rejected "
+                    "(fault active or OPA462 unavailable)."
+                );
+            }
 
+            resetBuffer();
+            return;
+        }
+
+        char *endPointer = nullptr;
         long value = strtol(commandBuffer, &endPointer, 10);
 
-        // Validate the complete command.
         if (endPointer == commandBuffer ||
             *endPointer != '\0' ||
             value < 0 ||
@@ -61,19 +77,25 @@ namespace SerialProtocol
 
         uint16_t code = static_cast<uint16_t>(value);
 
-        // Send the new DAC code.
-        if (!DAC::write(code))
+        if (dacFaultLocked && code != 0)
         {
-            Serial.println("ERROR: DAC write failed.");
+            Serial.println(
+                "ERROR: DAC locked due to OPA462 fault."
+            );
 
             resetBuffer();
             return;
         }
 
-        // Calculate the nominal DAC output voltage.
+        if (!DAC::write(code))
+        {
+            Serial.println("ERROR: DAC write failed.");
+            resetBuffer();
+            return;
+        }
+
         float expectedVoltage = DAC::codeToVoltage(code);
 
-        // Preserve the response format expected by the Python GUI.
         Serial.printf(
             "Code: %u | Expected output: %.5f V\n",
             code,
@@ -86,35 +108,31 @@ namespace SerialProtocol
     void initialize()
     {
         resetBuffer();
+        dacFaultLocked = false;
+        enableRequestHandler = nullptr;
     }
 
     void update()
     {
-        // Process all currently available serial characters.
         while (Serial.available() > 0)
         {
             char incomingCharacter = Serial.read();
 
-            // A newline terminates the current command.
             if (incomingCharacter == '\n')
             {
                 processCommand();
                 continue;
             }
 
-            // Ignore carriage returns for compatibility with CRLF.
             if (incomingCharacter == '\r')
                 continue;
 
-            // Once overflow occurs, discard characters until newline.
             if (bufferOverflow)
                 continue;
 
-            // Store the incoming character if space remains.
             if (bufferIndex < COMMAND_BUFFER_SIZE - 1)
             {
-                commandBuffer[bufferIndex] = incomingCharacter;
-                bufferIndex++;
+                commandBuffer[bufferIndex++] = incomingCharacter;
             }
             else
             {
@@ -126,14 +144,33 @@ namespace SerialProtocol
     void sendTelemetry(
         float temperature,
         float gradient,
-        bool calibrated
+        bool calibrated,
+        bool opaPresent,
+        bool faultLatched,
+        bool faultActive,
+        bool opaEnabled
     )
     {
+        // Eight comma-separated fields, consumed by the Python GUI.
         Serial.printf(
-            "TELEMETRY,%.3f,%.3f,%u\n",
+            "TELEMETRY,%.3f,%.3f,%u,%u,%u,%u,%u\n",
             temperature,
             gradient,
-            calibrated ? 1U : 0U
+            calibrated ? 1U : 0U,
+            opaPresent ? 1U : 0U,
+            faultLatched ? 1U : 0U,
+            faultActive ? 1U : 0U,
+            opaEnabled ? 1U : 0U
         );
+    }
+
+    void setDACFaultLock(bool locked)
+    {
+        dacFaultLocked = locked;
+    }
+
+    void setEnableRequestHandler(EnableRequestHandler handler)
+    {
+        enableRequestHandler = handler;
     }
 }

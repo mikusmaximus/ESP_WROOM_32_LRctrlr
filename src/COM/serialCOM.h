@@ -2,18 +2,24 @@
 
 namespace SerialProtocol
 {
-    // Initialize the internal serial parser.
-    // Serial.begin() is still handled by main.cpp.
-    void initialize();
+    using EnableRequestHandler = bool (*)();
 
-    // Process any serial data currently available.
-    // This function is non-blocking.
+    void initialize();
     void update();
 
-    // Transmit one temperature telemetry message.
     void sendTelemetry(
         float temperature,
         float gradient,
-        bool calibrated
+        bool calibrated,
+        bool opaPresent,
+        bool faultLatched,
+        bool faultActive,
+        bool opaEnabled
     );
+
+    void setDACFaultLock(bool locked);
+
+    // Register the main-controller function that validates and performs
+    // an explicit OPA462 enable/re-enable request.
+    void setEnableRequestHandler(EnableRequestHandler handler);
 }
