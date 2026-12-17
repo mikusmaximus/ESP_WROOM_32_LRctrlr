@@ -1,100 +1,105 @@
 #include <Arduino.h>
-#include <Wire.h>
 
-static constexpr uint8_t PIN_I2C_SDA   = 21;
-static constexpr uint8_t PIN_I2C_SCL   = 22;
-static constexpr uint8_t PIN_DAC_RESET = 16;
-static constexpr uint8_t PIN_DAC_LDAC  = 17;
-static constexpr uint8_t DAC_ADDRESS   = 0x4C;
+#include "config.h"
+#include "hardware/gpio.h"
+#include "DAC/DAC.h"
 
-bool writeDAC(uint16_t code)
+// --------------------------------------------------
+// SYSTEM INITIALIZATION
+// --------------------------------------------------
+
+void setup()
 {
-    Wire.beginTransmission(DAC_ADDRESS);
+    // Initialize USB serial.
+    Serial.begin(SERIAL_BAUD_RATE);
+    delay(500);
 
-    // Write DAC register and input register.
-    Wire.write(0x30);
-    Wire.write((uint8_t)(code >> 8));
-    Wire.write((uint8_t)(code & 0xFF));
+    Serial.println();
+    Serial.println("=== ESP32 CONTROLLER ===");
 
-    uint8_t result = Wire.endTransmission();
+    // Initialize GPIO using the configured prototype.
+    GPIO::initialize(DEFAULT_PROTOTYPE_MODE);
 
-    if (result != 0)
+    // Initialize and verify DAC communication.
+    if (!DAC::initialize())
     {
-        Serial.printf("I2C write failed: %u\n", result);
-        return false;
+        Serial.println("ERROR: DAC initialization failed.");
+        Serial.println("Controller halted.");
+
+        while (true)
+        {
+            delay(1000);
+        }
     }
 
-    float expectedVoltage = 2.5f * ((float)code / 65536.0f);
+    Serial.println("DAC detected at 0x4C.");
 
+    // Establish a safe initial DAC output.
+    if (!DAC::write(0))
+    {
+        Serial.println("ERROR: Failed to initialize DAC output.");
+        Serial.println("Controller halted.");
+
+        while (true)
+        {
+            delay(1000);
+        }
+    }
+
+    Serial.println("DAC initialized. Output set to 0 V.");
+    Serial.println();
+    Serial.println("Enter a DAC code from 0 to 65535.");
+}
+
+
+// --------------------------------------------------
+// SERIAL COMMAND PROCESSING
+// --------------------------------------------------
+
+void loop()
+{
+    if (!Serial.available())
+        return;
+
+    String command = Serial.readStringUntil('\n');
+    command.trim();
+
+    if (command.length() == 0)
+        return;
+
+    char *endPointer = nullptr;
+
+    long value = strtol(command.c_str(), &endPointer, 10);
+
+    // Validate the received DAC code.
+    if (endPointer == command.c_str() ||
+        *endPointer != '\0' ||
+        value < 0 ||
+        value > DAC_MAX_CODE)
+    {
+        Serial.println(
+            "ERROR: Enter an integer from 0 to 65535."
+        );
+
+        return;
+    }
+
+    uint16_t code = static_cast<uint16_t>(value);
+
+    // Write the DAC.
+    if (!DAC::write(code))
+    {
+        Serial.println("ERROR: DAC write failed.");
+        return;
+    }
+
+    // Calculate nominal output voltage.
+    float expectedVoltage = DAC::codeToVoltage(code);
+
+    // Preserve the existing Python GUI response format.
     Serial.printf(
         "Code: %u | Expected output: %.5f V\n",
         code,
         expectedVoltage
     );
-
-    return true;
-}
-
-void setup()
-{
-    Serial.begin(115200);
-    delay(500);
-
-    Serial.println();
-    Serial.println("=== AD5693R DAC OUTPUT TEST ===");
-
-    // Release DAC reset.
-    pinMode(PIN_DAC_RESET, OUTPUT);
-    digitalWrite(PIN_DAC_RESET, HIGH);
-
-    // LDAC active-low: immediate output updates.
-    pinMode(PIN_DAC_LDAC, OUTPUT);
-    digitalWrite(PIN_DAC_LDAC, LOW);
-
-    delay(100);
-
-    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-    Wire.setClock(100000);
-
-    // Verify DAC acknowledgement.
-    Wire.beginTransmission(DAC_ADDRESS);
-
-    if (Wire.endTransmission() != 0)
-    {
-        Serial.println("ERROR: DAC not detected at 0x4C.");
-        return;
-    }
-
-    Serial.println("DAC detected at 0x4C.");
-
-    writeDAC(0);
-
-    Serial.println();
-    Serial.println("Enter a DAC code from 0 to 65535.");
-}
-
-void loop()
-{
-    if (Serial.available())
-    {
-        String command = Serial.readStringUntil('\n');
-        command.trim();
-
-        if (command.length() == 0)
-            return;
-
-        char *endPointer = nullptr;
-        long value = strtol(command.c_str(), &endPointer, 10);
-
-        if (endPointer == command.c_str() ||
-            *endPointer != '\0' ||
-            value < 0 ||
-            value > 65535)
-        {
-            Serial.println("ERROR: Enter an integer from 0 to 65535.");
-            return;
-        }
-
-        writeDAC((uint16_t)value);
-    }
 }

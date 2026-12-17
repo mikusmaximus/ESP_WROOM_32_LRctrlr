@@ -1,7 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
-#include "../../include/config.h"
+#include "config.h"
 
 namespace GPIO
 {

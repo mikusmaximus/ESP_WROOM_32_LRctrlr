@@ -1,6 +1,7 @@
 #include "gpio.h"
 
-#include "../../include/pins.h"
+#include "pins.h"
+#include "config.h"
 
 namespace GPIO
 {
@@ -11,29 +12,25 @@ namespace GPIO
     {
         currentMode = mode;
 
-        // Analog input
+        // Thermistor analog input
         pinMode(PIN_THERMISTOR, INPUT);
 
-        // DAC control pins
-        // RESET is active-low: HIGH is the inactive state.
+        // DAC RESET: active-low, HIGH releases reset.
         pinMode(PIN_DAC_RESET, OUTPUT);
         digitalWrite(PIN_DAC_RESET, HIGH);
 
-        // LDAC is active-low: HIGH is the inactive state.
+        // DAC LDAC: active-low.
+        // Holding LOW allows immediate DAC updates.
         pinMode(PIN_DAC_LDAC, OUTPUT);
-        digitalWrite(PIN_DAC_LDAC, HIGH);
+        digitalWrite(PIN_DAC_LDAC, LOW);
 
-        // OPA462 interface
-        // GPIO34 is input-only and has no internal pull-up/down.
-        // The external circuit must establish its logic level.
+        // OPA462 status input.
+        // GPIO34 has no internal pull-up/down.
         pinMode(PIN_OPA462_STATUS, INPUT);
 
-        // Do not drive the OPA462 enable pin unless Prototype A
-        // is selected and its electrical interface is verified.
-        if (currentMode == PrototypeMode::PROTOTYPE_A)
-        {
-            pinMode(PIN_OPA462_ENABLE, INPUT);
-        }
+        // Do not drive OPA462 enable until its
+        // electrical interface has been verified.
+        pinMode(PIN_OPA462_ENABLE, INPUT);
     }
 
 
@@ -41,17 +38,9 @@ namespace GPIO
     {
         currentMode = mode;
 
-        if (currentMode == PrototypeMode::PROTOTYPE_A)
-        {
-            pinMode(PIN_OPA462_STATUS, INPUT);
-            pinMode(PIN_OPA462_ENABLE, INPUT);
-        }
-        else
-        {
-            // Do not use the OPA462 interface in Prototype B.
-            pinMode(PIN_OPA462_ENABLE, INPUT);
-            pinMode(PIN_OPA462_STATUS, INPUT);
-        }
+        // Keep OPA462 pins undriven in both modes.
+        pinMode(PIN_OPA462_STATUS, INPUT);
+        pinMode(PIN_OPA462_ENABLE, INPUT);
     }
 
 
@@ -60,10 +49,9 @@ namespace GPIO
         if (currentMode != PrototypeMode::PROTOTYPE_A)
             return;
 
-        // Intentionally not implemented yet.
-        //
-        // We need to verify the actual E/D interface polarity,
-        // voltage levels, and reference before driving this pin.
+        // Intentionally not implemented.
+        // E/D polarity and electrical levels must
+        // be verified before configuring this pin.
         (void)enabled;
     }
 

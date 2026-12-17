@@ -17,6 +17,15 @@ constexpr uint32_t I2C_CLOCK_SPEED = 100000;
 
 
 // --------------------------------------------------
+// DAC CONFIGURATION
+// --------------------------------------------------
+
+constexpr uint8_t DAC_I2C_ADDRESS = 0x4C;
+constexpr float DAC_REFERENCE_VOLTAGE = 2.5f;
+constexpr uint16_t DAC_MAX_CODE = 65535;
+
+
+// --------------------------------------------------
 // ADC CONFIGURATION
 // --------------------------------------------------
 
